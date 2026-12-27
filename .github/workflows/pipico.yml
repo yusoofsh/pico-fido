@@ -18,6 +18,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   PICO_SDK_SHA: 079c6f39023649b154152db30f1d781e884879bc     # Pico SDK 2.3.1
   PICO_TINYUSB_SHA: 86ad6e56c1700e85f1c5678607a762cfe3aa2f47 # Pico SDK 2.3.1 lib/tinyusb
