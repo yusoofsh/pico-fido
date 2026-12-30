@@ -22,6 +22,8 @@ option(PIPICO_REPRODUCIBLE_BUILD "Normalize firmware paths and omit build-date m
 set(USB_VID 0x2E8A)
 set(USB_PID 0x10FE)
 
+set(ENABLE_PQC ON CACHE BOOL "Enable/disable PQC support" ON)
+
 if(ESP_PLATFORM)
     set(PICOKEYS_COMPONENTS fido)
     include($ENV{IDF_PATH}/tools/cmake/project.cmake)
@@ -66,6 +68,14 @@ endif()
 
 include(pico-keys-sdk/cmake/options.cmake)
 
+option(NIST_STRICT "Use ML-DSA, ES384, and ES512 (plus Ed448 when EdDSA is enabled) for new credentials" OFF)
+if(NIST_STRICT)
+    set(ENABLE_PQC ON)
+    # P-256 remains available for CTAP key agreement.
+    add_compile_definitions(FIDO_NIST_STRICT=1)
+    message(STATUS "NIST_STRICT credential profile: enabled")
+endif()
+
 option(ENABLE_POWER_ON_RESET "Enable/disable power cycle on reset" ON)
 configure_bool_option(
     ENABLE_POWER_ON_RESET
@@ -100,6 +110,14 @@ configure_bool_option(
     "Pipico companion: \t\t disabled"
 )
 
+option(DISABLE_PICO_VAULT "Disable Pico Vault support" OFF)
+configure_bool_option(
+    DISABLE_PICO_VAULT
+    DISABLE_PICO_VAULT
+    "Pico Vault: \t\t\t disabled"
+    "Pico Vault: \t\t\t enabled"
+)
+
 if(FORBID_DISABLE_AUV)
     add_compile_definitions(FORBID_DISABLE_AUV=1)
 endif()
@@ -130,6 +148,27 @@ endif()
 
 set(USB_ITF_HID 1)
 include(pico-keys-sdk/picokeys_sdk_import.cmake)
+
+if(ENABLE_PQC AND NOT ESP_PLATFORM)
+    foreach(MLDSA_LEVEL 44 65 87)
+        target_compile_definitions(mldsa${MLDSA_LEVEL} PRIVATE
+            "MLD_CONFIG_FILE=\"${CMAKE_CURRENT_LIST_DIR}/src/fido/mldsa_native_config.h\"")
+    endforeach()
+endif()
+
+if(DISABLE_PICO_VAULT)
+    set(PICO_VAULT_SDK_SOURCES
+        "${CMAKE_CURRENT_LIST_DIR}/pico-keys-sdk/src/fs/vault_container.c"
+        "${CMAKE_CURRENT_LIST_DIR}/pico-keys-sdk/src/vault.c"
+    )
+    list(REMOVE_ITEM PICOKEYS_SOURCES ${PICO_VAULT_SDK_SOURCES})
+    if(TARGET picokeys_sdk)
+        get_target_property(PICOKEYS_SDK_INTERFACE_SOURCES picokeys_sdk INTERFACE_SOURCES)
+        list(REMOVE_ITEM PICOKEYS_SDK_INTERFACE_SOURCES ${PICO_VAULT_SDK_SOURCES})
+        set_property(TARGET picokeys_sdk PROPERTY INTERFACE_SOURCES "${PICOKEYS_SDK_INTERFACE_SOURCES}")
+    endif()
+endif()
+
 SET_BUILD_NUMBER("${CMAKE_CURRENT_LIST_DIR}")
 
 if(NOT ESP_PLATFORM)
@@ -138,6 +177,7 @@ endif()
 
 list(APPEND SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/fido/fido.c
+    ${CMAKE_CURRENT_LIST_DIR}/src/fido/fido_mldsa.c
     ${CMAKE_CURRENT_LIST_DIR}/src/fido/object_authorization.c
     ${CMAKE_CURRENT_LIST_DIR}/src/fido/object_provider.c
     ${CMAKE_CURRENT_LIST_DIR}/src/fido/resident_container.c
@@ -158,11 +198,14 @@ list(APPEND SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/fido/cbor_cred_mgmt.c
     ${CMAKE_CURRENT_LIST_DIR}/src/fido/cbor_config.c
     ${CMAKE_CURRENT_LIST_DIR}/src/fido/cbor_vendor.c
-    ${CMAKE_CURRENT_LIST_DIR}/src/fido/fido_vault.c
     ${CMAKE_CURRENT_LIST_DIR}/src/fido/cbor_large_blobs.c
     ${CMAKE_CURRENT_LIST_DIR}/src/fido/management.c
     ${CMAKE_CURRENT_LIST_DIR}/src/fido/defs.c
 )
+
+if(NOT DISABLE_PICO_VAULT)
+    list(APPEND SOURCES ${CMAKE_CURRENT_LIST_DIR}/src/fido/fido_vault.c)
+endif()
 
 if(ENABLE_OATH_APP)
     list(APPEND SOURCES
@@ -211,6 +254,9 @@ endif()
 if(NOT ESP_PLATFORM)
     target_sources(pico_fido PUBLIC ${SOURCES})
     target_include_directories(pico_fido PUBLIC ${INCLUDES})
+    if(ENABLE_PQC)
+        target_compile_definitions(pico_fido PRIVATE USB_BUFFER_SIZE=8192)
+    endif()
 
     set(COMMON_COMPILE_OPTIONS
         -Wall
@@ -472,6 +518,24 @@ if(NOT ESP_PLATFORM)
             normal_completion_rearm cancel_clear_rearm mapping_f13_f16)
             add_test(NAME glue_${scene} COMMAND fido_pipico_glue_test ${scene})
         endforeach()
+
+        if(ENABLE_PQC)
+            add_executable(fido_mldsa_test
+                ${CMAKE_CURRENT_LIST_DIR}/src/fido/fido_mldsa.c
+                ${CMAKE_CURRENT_LIST_DIR}/tests/fido_mldsa_test.c
+            )
+            target_include_directories(fido_mldsa_test PRIVATE ${INCLUDES})
+            target_compile_options(fido_mldsa_test PRIVATE -ffunction-sections -fdata-sections)
+            target_compile_definitions(fido_mldsa_test PRIVATE USB_BUFFER_SIZE=8192)
+            if(APPLE)
+                target_link_options(fido_mldsa_test PRIVATE -Wl,-dead_strip)
+            elseif(NOT MSVC)
+                target_link_options(fido_mldsa_test PRIVATE -Wl,--gc-sections)
+            endif()
+            target_link_libraries(fido_mldsa_test PRIVATE mbedtls tinycbor mldsa44 mldsa65 mldsa87)
+            add_test(NAME fido_mldsa_test COMMAND fido_mldsa_test)
+        endif()
+
     else()
         target_link_libraries(
             pico_fido
